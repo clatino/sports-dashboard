@@ -1,0 +1,7 @@
+{
+  "rewrites": [
+    { "source": "/api/news/:category", "destination": "/api/news" },
+    { "source": "/api/categories", "destination": "/api/categories" },
+    { "source": "/api/health", "destination": "/api/health" }
+  ]
+}
