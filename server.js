@@ -18,6 +18,9 @@ const cache = new NodeCache({ stdTTL: 180, checkperiod: 60 });
 
 const PORT = process.env.PORT || 3000;
 
+// --- Valid categories (used for hasOwnProperty checks) ---
+const VALID_CATEGORIES = new Set(['yankees', 'giants', 'wwe', 'golf', 'nfl', 'baseball']);
+
 // --- Feed Configuration ---
 
 const FEED_CONFIG = {
@@ -26,7 +29,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25&team=10',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25&team=10',
         name: 'ESPN'
       },
       {
@@ -48,7 +51,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25&team=19',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25&team=19',
         name: 'ESPN'
       },
       {
@@ -85,7 +88,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/golf/pga/news?limit=25',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/golf/pga/news?limit=25',
         name: 'ESPN'
       },
       {
@@ -105,7 +108,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25',
         name: 'ESPN'
       },
       {
@@ -125,7 +128,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25',
         name: 'ESPN'
       },
       {
@@ -148,31 +151,50 @@ function hashString(str) {
   return crypto.createHash('md5').update(str).digest('hex').slice(0, 12);
 }
 
+// Validate image URLs: only allow http/https protocols
+function sanitizeImageUrl(url) {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    return trimmed;
+  }
+  return null; // reject javascript:, data:, and other protocols
+}
+
 function extractImageFromRss(item) {
   // Try media:content
   if (item.mediaContent && item.mediaContent.$ && item.mediaContent.$.url) {
-    return item.mediaContent.$.url;
+    return sanitizeImageUrl(item.mediaContent.$.url);
   }
   // Try media:thumbnail
   if (item.mediaThumbnail && item.mediaThumbnail.$ && item.mediaThumbnail.$.url) {
-    return item.mediaThumbnail.$.url;
+    return sanitizeImageUrl(item.mediaThumbnail.$.url);
   }
   // Try enclosure
   if (item.enclosure && item.enclosure.url && item.enclosure.type && item.enclosure.type.startsWith('image')) {
-    return item.enclosure.url;
+    return sanitizeImageUrl(item.enclosure.url);
   }
   // Try to extract from content:encoded or content
   const content = item['content:encoded'] || item.content || '';
   const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["']/);
   if (imgMatch) {
-    return imgMatch[1];
+    return sanitizeImageUrl(imgMatch[1]);
   }
   return null;
 }
 
+// Fixed stripHtml: strip tags first, then decode entities safely
+// Does NOT decode < > " to prevent re-introducing HTML
 function stripHtml(html) {
   if (!html) return '';
-  return html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim();
+  return html
+    .replace(/<[^>]*>?/g, '')   // strip tags (handles unclosed tags too)
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .trim();
+  // Note: intentionally NOT decoding &lt; &gt; &quot; to prevent XSS
 }
 
 // --- Normalizers ---
@@ -183,7 +205,7 @@ function normalizeEspnApi(data, sourceName, category) {
     title: article.headline || '',
     description: article.description || '',
     url: (article.links && article.links.web && article.links.web.href) || '',
-    imageUrl: (article.images && article.images.length > 0) ? article.images[0].url : null,
+    imageUrl: sanitizeImageUrl((article.images && article.images.length > 0) ? article.images[0].url : null),
     source: sourceName,
     published: article.published || new Date().toISOString(),
     category
@@ -293,11 +315,12 @@ async function fetchCategoryNews(category) {
     if (result.status === 'fulfilled') {
       const { source, articles, error } = result.value;
       if (error) {
-        warnings.push(`${source}: ${error}`);
+        // Sanitize warning: only include source name, not internal error details
+        warnings.push(`${source} temporarily unavailable`);
       }
       allArticles = allArticles.concat(articles);
     } else {
-      warnings.push(`Unknown source failed: ${result.reason}`);
+      warnings.push('A source is temporarily unavailable');
     }
   }
 
@@ -320,15 +343,56 @@ async function fetchCategoryNews(category) {
   return response;
 }
 
+// --- Security Middleware ---
+
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+  next();
+});
+
 // --- Express Routes ---
 
 app.use(express.static(path.join(__dirname, 'public')));
 
-app.get('/api/news/:category', async (req, res) => {
+// Simple rate limiting: track requests per IP
+const rateLimitMap = new Map();
+const RATE_LIMIT_WINDOW = 60 * 1000; // 1 minute
+const RATE_LIMIT_MAX = 60; // 60 requests per minute per IP
+
+function rateLimit(req, res, next) {
+  const ip = req.ip || req.connection.remoteAddress;
+  const now = Date.now();
+  const entry = rateLimitMap.get(ip);
+
+  if (entry && now - entry.start < RATE_LIMIT_WINDOW) {
+    entry.count++;
+    if (entry.count > RATE_LIMIT_MAX) {
+      return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    }
+  } else {
+    rateLimitMap.set(ip, { start: now, count: 1 });
+  }
+
+  // Clean old entries periodically
+  if (rateLimitMap.size > 1000) {
+    for (const [key, val] of rateLimitMap) {
+      if (now - val.start > RATE_LIMIT_WINDOW) rateLimitMap.delete(key);
+    }
+  }
+
+  next();
+}
+
+app.get('/api/news/:category', rateLimit, async (req, res) => {
   const { category } = req.params;
 
-  if (!FEED_CONFIG[category]) {
-    return res.status(400).json({ error: `Invalid category. Valid categories: ${Object.keys(FEED_CONFIG).join(', ')}` });
+  // Fix: use Set check to prevent prototype pollution
+  if (!VALID_CATEGORIES.has(category)) {
+    return res.status(400).json({ error: 'Invalid category' });
   }
 
   try {
@@ -336,7 +400,8 @@ app.get('/api/news/:category', async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error(`Error fetching ${category}:`, err);
-    res.status(500).json({ error: 'Failed to fetch news', details: err.message });
+    // Sanitized error: don't leak internal details
+    res.status(500).json({ error: 'Failed to fetch news. Please try again later.' });
   }
 });
 
@@ -350,7 +415,8 @@ app.get('/api/categories', (req, res) => {
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', uptime: process.uptime() });
+  // Removed uptime disclosure
+  res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
 // --- Start Server ---

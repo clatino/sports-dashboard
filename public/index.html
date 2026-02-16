@@ -472,6 +472,8 @@
 
     // --- Tab Switching ---
     function switchTab(category) {
+      // Validate category against known list
+      if (!VALID_CATEGORY_IDS.has(category)) return;
       activeCategory = category;
 
       // Update active class
@@ -541,7 +543,7 @@
 
     function renderCard(article) {
       const imageHtml = article.imageUrl
-        ? `<div class="card-image" style="background-image: url('${escapeHtml(article.imageUrl)}')"></div>`
+        ? `<div class="card-image" style="background-image: url('${escapeCssUrl(article.imageUrl)}')"></div>`
         : `<div class="card-image no-image"></div>`;
 
       const badgeClass = getBadgeClass(article.source);
@@ -671,6 +673,18 @@
       div.textContent = str;
       return div.innerHTML;
     }
+
+    // Escape for CSS url() context: strips single/double quotes, parens, and non-http protocols
+    function escapeCssUrl(url) {
+      if (!url) return '';
+      // Only allow http/https URLs
+      if (!url.startsWith('https://') && !url.startsWith('http://')) return '';
+      // Remove characters that can break out of CSS url('...')
+      return url.replace(/['"\\()]/g, '');
+    }
+
+    // Validate category is in our known list
+    const VALID_CATEGORY_IDS = new Set(CATEGORIES.map(c => c.id));
 
     function truncate(str, len) {
       if (str.length <= len) return str;

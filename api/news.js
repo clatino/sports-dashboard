@@ -18,12 +18,17 @@ const CACHE_TTL = 180 * 1000; // 3 minutes
 function cacheGet(key) {
   const entry = cacheStore[key];
   if (entry && Date.now() - entry.time < CACHE_TTL) return entry.data;
+  // Clean expired entry
+  if (entry) delete cacheStore[key];
   return null;
 }
 
 function cacheSet(key, data) {
   cacheStore[key] = { data, time: Date.now() };
 }
+
+// --- Valid categories (prevents prototype pollution) ---
+const VALID_CATEGORIES = new Set(['yankees', 'giants', 'wwe', 'golf', 'nfl', 'baseball']);
 
 // --- Feed Configuration ---
 
@@ -33,7 +38,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25&team=10',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25&team=10',
         name: 'ESPN'
       },
       {
@@ -55,7 +60,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25&team=19',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25&team=19',
         name: 'ESPN'
       },
       {
@@ -92,7 +97,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/golf/pga/news?limit=25',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/golf/pga/news?limit=25',
         name: 'ESPN'
       },
       {
@@ -112,7 +117,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/news?limit=25',
         name: 'ESPN'
       },
       {
@@ -132,7 +137,7 @@ const FEED_CONFIG = {
     sources: [
       {
         type: 'espn-api',
-        url: 'http://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25',
+        url: 'https://site.api.espn.com/apis/site/v2/sports/baseball/mlb/news?limit=25',
         name: 'ESPN'
       },
       {
@@ -155,25 +160,42 @@ function hashString(str) {
   return crypto.createHash('md5').update(str).digest('hex').slice(0, 12);
 }
 
-function extractImageFromRss(item) {
-  if (item.mediaContent && item.mediaContent.$ && item.mediaContent.$.url) {
-    return item.mediaContent.$.url;
+// Validate image URLs: only allow http/https protocols
+function sanitizeImageUrl(url) {
+  if (!url || typeof url !== 'string') return null;
+  const trimmed = url.trim();
+  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
+    return trimmed;
   }
-  if (item.mediaThumbnail && item.mediaThumbnail.$ && item.mediaThumbnail.$.url) {
-    return item.mediaThumbnail.$.url;
-  }
-  if (item.enclosure && item.enclosure.url && item.enclosure.type && item.enclosure.type.startsWith('image')) {
-    return item.enclosure.url;
-  }
-  const content = item['content:encoded'] || item.content || '';
-  const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["']/);
-  if (imgMatch) return imgMatch[1];
   return null;
 }
 
+function extractImageFromRss(item) {
+  if (item.mediaContent && item.mediaContent.$ && item.mediaContent.$.url) {
+    return sanitizeImageUrl(item.mediaContent.$.url);
+  }
+  if (item.mediaThumbnail && item.mediaThumbnail.$ && item.mediaThumbnail.$.url) {
+    return sanitizeImageUrl(item.mediaThumbnail.$.url);
+  }
+  if (item.enclosure && item.enclosure.url && item.enclosure.type && item.enclosure.type.startsWith('image')) {
+    return sanitizeImageUrl(item.enclosure.url);
+  }
+  const content = item['content:encoded'] || item.content || '';
+  const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["']/);
+  if (imgMatch) return sanitizeImageUrl(imgMatch[1]);
+  return null;
+}
+
+// Fixed stripHtml: does NOT decode &lt; &gt; &quot; to prevent XSS
 function stripHtml(html) {
   if (!html) return '';
-  return html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').trim();
+  return html
+    .replace(/<[^>]*>?/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .trim();
 }
 
 // --- Normalizers ---
@@ -184,7 +206,7 @@ function normalizeEspnApi(data, sourceName, category) {
     title: article.headline || '',
     description: article.description || '',
     url: (article.links && article.links.web && article.links.web.href) || '',
-    imageUrl: (article.images && article.images.length > 0) ? article.images[0].url : null,
+    imageUrl: sanitizeImageUrl((article.images && article.images.length > 0) ? article.images[0].url : null),
     source: sourceName,
     published: article.published || new Date().toISOString(),
     category
@@ -289,10 +311,13 @@ async function fetchCategoryNews(category) {
   for (const result of results) {
     if (result.status === 'fulfilled') {
       const { source, articles, error } = result.value;
-      if (error) warnings.push(`${source}: ${error}`);
+      if (error) {
+        // Sanitized: don't leak internal error details to client
+        warnings.push(`${source} temporarily unavailable`);
+      }
       allArticles = allArticles.concat(articles);
     } else {
-      warnings.push(`Unknown source failed: ${result.reason}`);
+      warnings.push('A source is temporarily unavailable');
     }
   }
 
@@ -318,10 +343,9 @@ module.exports = async function handler(req, res) {
   const parts = url.pathname.split('/').filter(Boolean);
   const category = parts[parts.length - 1]; // last segment
 
-  if (!FEED_CONFIG[category]) {
-    return res.status(400).json({
-      error: `Invalid category. Valid categories: ${Object.keys(FEED_CONFIG).join(', ')}`
-    });
+  // Fix: use Set check to prevent prototype pollution
+  if (!VALID_CATEGORIES.has(category)) {
+    return res.status(400).json({ error: 'Invalid category' });
   }
 
   try {
@@ -330,6 +354,7 @@ module.exports = async function handler(req, res) {
     res.status(200).json(data);
   } catch (err) {
     console.error(`Error fetching ${category}:`, err);
-    res.status(500).json({ error: 'Failed to fetch news', details: err.message });
+    // Sanitized error: don't leak internal details
+    res.status(500).json({ error: 'Failed to fetch news. Please try again later.' });
   }
 };
